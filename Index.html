@@ -1,0 +1,412 @@
+<!DOCTYPE html><html lang="el">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Thundercats Tactics</title>
+  <style>
+    :root { --bg:#0b0b10; --ink:#f5f7fb; --muted:#9aa3b2; --accent:#66e0a3; --danger:#ff6b6b; --tile:#1a1f2b; --tile2:#202637; --sel:#4da3ff; }
+    *{box-sizing:border-box} html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif}
+    #wrap{display:flex;flex-direction:column;gap:8px;max-width:840px;margin:0 auto;padding:8px}
+    #hud{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+    button{background:#2a3144;color:var(--ink);border:1px solid #3a435b;border-radius:10px;padding:10px 12px;font-weight:600}
+    button:active{transform:translateY(1px)}
+    #log{flex:1;min-height:40px;background:#121521;border:1px solid #232a3e;border-radius:10px;padding:8px;font-size:13px;color:var(--muted)}
+    canvas{width:100%;aspect-ratio:1/1;border:1px solid #232a3e;border-radius:14px;background:linear-gradient(180deg,#0e1220,#0a0d18)}
+    #panel{display:flex;gap:6px;flex-wrap:wrap}
+    .pill{background:#121521;border:1px solid #232a3e;border-radius:999px;padding:6px 10px;font-size:12px;color:var(--muted)}
+    .hp{color:var(--accent)} .ap{color:#4da3ff} .atk{color:#ffd166}
+    #overlay{position:fixed;inset:0;background:rgba(10,12,18,.9);display:none;align-items:center;justify-content:center;padding:12px}
+    #card{max-width:720px;width:100%;background:#0f1322;border:1px solid #232a3e;border-radius:16px;padding:14px}
+    #grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
+    .upg{background:#161b2c;border:1px solid #2a3144;border-radius:12px;padding:12px}
+    .upg h3{margin:0 0 6px 0;font-size:15px}
+    .upg p{margin:0 0 8px 0;color:var(--muted);font-size:13px}
+    .upg button{width:100%}
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div id="hud">
+      <div id="panel" aria-label="unit stats"></div>
+      <button id="btnMove">Κίνηση</button>
+      <button id="btnAttack">Επίθεση</button>
+      <button id="btnEnd">Τέλος Γύρου</button>
+      <div id="log">Έναρξη αποστολής.</div>
+    </div>
+    <canvas id="cv" width="600" height="600" aria-label="χάρτης μάχης"></canvas>
+  </div>  <!-- Οθόνη Αναβαθμίσεων μεταξύ επιπέδων -->  <div id="overlay">
+    <div id="card">
+      <h2>Αναβαθμίσεις Ομάδας</h2>
+      <p style="color:var(--muted)">Κέρδισες αποστολή! Διάλεξε μία αναβάθμιση για κάθε ήρωα πριν την επόμενη μάχη.</p>
+      <div id="grid"></div>
+      <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">
+        <button id="nextLvl">Συνέχεια ▶</button>
+      </div>
+    </div>
+  </div>  <script>
+  // --- Βασικές σταθερές ---
+  const T = 12;              // πλακίδια ανά σειρά/στήλη (12x12)
+  const S = 48;              // μέγεθος πλακιδίου σε px (12*48 = 576 μέσα σε καμβά 600)
+  const MAP_PAD = 12;        // περιθώριο γύρω από το grid
+  const MAX_AP = 3;          // action points ανά γύρο
+
+  const canvas = document.getElementById('cv');
+  const ctx = canvas.getContext('2d');
+  const logEl = document.getElementById('log');
+  const btnMove = document.getElementById('btnMove');
+  const btnAttack = document.getElementById('btnAttack');
+  const btnEnd = document.getElementById('btnEnd');
+  const panel = document.getElementById('panel');
+
+  const overlay = document.getElementById('overlay');
+  const gridEl = document.getElementById('grid');
+  const nextLvlBtn = document.getElementById('nextLvl');
+
+  // --- Κατάσταση παιχνιδιού ---
+  let state = {
+    levelIndex: 0,
+    mode: 'move', // 'move' | 'attack'
+    turn: 'heroes', // 'heroes' | 'enemies'
+    selected: null,
+    heroes: [],
+    enemies: [],
+    rngSeed: 12345,
+  };
+
+  function rng(){ // απλός LCG για σταθερή τυχαιότητα
+    state.rngSeed = (1103515245*state.rngSeed + 12345) % 0x80000000;
+    return state.rngSeed / 0x80000000;
+  }
+
+  // --- Ήρωες (ονόματα εμπνευσμένα, χωρίς λογότυπα) ---
+  function makeHero(name, x, y){
+    return {type:'hero',name,x,y,hp:10,maxHp:10,ap:MAX_AP,atk:4,range:1,alive:true,ev:0};
+  }
+
+  // --- Εχθροί ---
+  function makeEnemy(kind, x, y){
+    const hp = kind==='brute'?12:8; const atk = kind==='brute'?5:3; const range = 1;
+    return {type:'enemy',kind,x,y,hp,maxHp:hp,ap:MAX_AP,atk,range,alive:true};
+  }
+
+  // --- Επίπεδα ---
+  const levels = [
+    { name:'Ερείπια της Τρίτης Σελήνης', obstacles: 18, enemies:[{k:'grunt',n:4},{k:'brute',n:1}] },
+    { name:'Ναός της Αστρικής Λάμας', obstacles: 22, enemies:[{k:'grunt',n:5},{k:'brute',n:2}] },
+    { name:'Κρύπτη των Αρχαίων', obstacles: 26, enemies:[{k:'grunt',n:7},{k:'brute',n:3}] },
+    { name:'Παράκτιο Φρούριο', obstacles: 30, enemies:[{k:'grunt',n:8},{k:'brute',n:4}] },
+  ];
+
+  let map = createMap();
+
+  function createMap(){
+    // 0: κενό, 1: εμπόδιο
+    const m = Array.from({length:T}, ()=>Array(T).fill(0));
+    // Τοποθέτηση εμποδίων με ψευδο-θόρυβο
+    const lvl = levels[state.levelIndex];
+    let placed = 0; let guard = 0;
+    while(placed < lvl.obstacles && guard < 2000){guard++;
+      const x = Math.floor(rng()*T), y = Math.floor(rng()*T);
+      if((x<2 && y<2) || (x>T-3 && y>T-3)) continue; // άφησε spawn ζώνες
+      if(m[y][x]===0){ m[y][x]=1; placed++; }
+    }
+    return m;
+  }
+
+  function spawnTeams(){
+    const H = [
+      makeHero('Λάιονο',0,0),
+      makeHero('Πάνθρο',1,0),
+      makeHero('Τσιτάρα',0,1),
+    ];
+    state.heroes = placeGroup(H, 0, 0, 2, 2);
+
+    const packs = levels[state.levelIndex].enemies;
+    let E = [];
+    packs.forEach(p=>{ for(let i=0;i<p.n;i++) E.push(makeEnemy(p.k, T-1, T-1)); });
+    state.enemies = placeGroup(E, T-2, T-2, 2, 2);
+  }
+
+  function placeGroup(units, sx, sy, w, h){
+    const placed=[]; let idx=0;
+    for(let y=sy; y<sy+h; y++){
+      for(let x=sx; x<sx+w; x++){
+        if(idx>=units.length) break;
+        if(map[y][x]===0) {
+          const u = units[idx++]; u.x=x; u.y=y; placed.push(u);
+        }
+      }
+    }
+    return placed;
+  }
+
+  function resetAP(){
+    [...state.heroes, ...state.enemies].forEach(u=>{ if(u.alive) u.ap=MAX_AP; });
+  }
+
+  function startLevel(){
+    map = createMap();
+    spawnTeams();
+    resetAP();
+    state.turn='heroes';
+    state.selected = state.heroes[0];
+    log(`Αποστολή: ${levels[state.levelIndex].name}`);
+    draw();
+    refreshPanel();
+  }
+
+  // --- Βοηθητικά ---
+  function log(msg){ logEl.textContent = msg; }
+  function tileToPx(v){ return MAP_PAD + v*S; }
+
+  function inBounds(x,y){ return x>=0 && x<T && y>=0 && y<T; }
+  function unitAt(x,y){
+    return state.heroes.find(u=>u.alive && u.x===x && u.y===y)
+        || state.enemies.find(u=>u.alive && u.x===x && u.y===y);
+  }
+
+  function manhattan(a,b){ return Math.abs(a.x-b.x)+Math.abs(a.y-b.y); }
+
+  // Σχεδίαση
+  function draw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    // πλέγμα
+    for(let y=0;y<T;y++){
+      for(let x=0;x<T;x++){
+        const px = tileToPx(x), py = tileToPx(y);
+        const even = (x+y)%2===0;
+        ctx.fillStyle = even ? getCSS('--tile') : getCSS('--tile2');
+        ctx.fillRect(px,py,S-2,S-2);
+        if(map[y][x]===1){
+          ctx.fillStyle = '#39415a';
+          ctx.fillRect(px+6,py+6,S-14,S-14);
+        }
+      }
+    }
+    // εμβέλειες/επιλογές
+    if(state.selected && state.turn==='heroes'){
+      const sel = state.selected;
+      if(state.mode==='move') paintMoves(sel);
+      if(state.mode==='attack') paintAttacks(sel);
+    }
+    // μονάδες
+    drawUnits(state.enemies, '#ff6b6b');
+    drawUnits(state.heroes, '#66e0a3');
+  }
+
+  function getCSS(varName){
+    return getComputedStyle(document.documentElement).getPropertyValue(varName);
+  }
+
+  function drawUnits(arr, color){
+    arr.forEach(u=>{
+      if(!u.alive) return;
+      const px = tileToPx(u.x)+6, py = tileToPx(u.y)+6;
+      ctx.fillStyle = color; ctx.strokeStyle = '#000';
+      ctx.lineWidth = 2; ctx.beginPath(); ctx.roundRect(px,py,S-18,S-18,8); ctx.fill(); ctx.stroke();
+      // μπάρα ζωής
+      const w = S-18; const ratio = u.hp/u.maxHp; const w2 = Math.max(0, Math.floor(w*ratio));
+      ctx.fillStyle = '#111'; ctx.fillRect(px, py-8, w, 5);
+      ctx.fillStyle = ratio>0.5? '#66e0a3' : '#ffb703'; if(ratio<0.25) ctx.fillStyle='#ff6b6b';
+      ctx.fillRect(px, py-8, w2, 5);
+      // ένδειξη AP
+      ctx.fillStyle = '#4da3ff';
+      for(let i=0;i<u.ap;i++){ ctx.fillRect(px+i*8, py+S-18, 6, 6); }
+      // επιλογή
+      if(u===state.selected){ ctx.strokeStyle = getCSS('--sel'); ctx.lineWidth=3; ctx.strokeRect(px-3,py-3,S-12,S-12); }
+    });
+  }
+
+  function paintMoves(u){
+    ctx.fillStyle = 'rgba(77,163,255,.22)';
+    for(let dy=-u.ap; dy<=u.ap; dy++){
+      for(let dx=-u.ap; dx<=u.ap; dx++){
+        const x=u.x+dx, y=u.y+dy; if(!inBounds(x,y)) continue;
+        if(Math.abs(dx)+Math.abs(dy) <= u.ap && map[y][x]===0 && !unitAt(x,y)){
+          ctx.fillRect(tileToPx(x)+2, tileToPx(y)+2, S-6, S-6);
+        }
+      }
+    }
+  }
+
+  function paintAttacks(u){
+    ctx.fillStyle = 'rgba(255,107,107,.22)';
+    const R = u.range;
+    for(let dy=-R; dy<=R; dy++){
+      for(let dx=-R; dx<=R; dx++){
+        if(Math.abs(dx)+Math.abs(dy)===0) continue;
+        const x=u.x+dx, y=u.y+dy; if(!inBounds(x,y)) continue;
+        ctx.fillRect(tileToPx(x)+10, tileToPx(y)+10, S-22, S-22);
+      }
+    }
+  }
+
+  // Χειρισμός αφής/κλικ
+  canvas.addEventListener('click', (e)=>{
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const x = Math.floor((mx - MAP_PAD)/S), y = Math.floor((my - MAP_PAD)/S);
+    if(!inBounds(x,y)) return;
+
+    if(state.turn==='heroes'){
+      // επιλέγω ήρωα
+      const h = state.heroes.find(u=>u.alive && u.x===x && u.y===y);
+      if(h){ state.selected=h; log(`Επιλογή: ${h.name}`); draw(); refreshPanel(); return; }
+
+      const sel = state.selected; if(!sel || !sel.alive) return;
+      if(state.mode==='move') tryMove(sel,x,y);
+      else if(state.mode==='attack') tryAttack(sel,x,y);
+    }
+  });
+
+  function tryMove(u,x,y){
+    if(u.ap<=0){ log('Δεν έχεις AP για κίνηση.'); return; }
+    if(map[y][x]===1 || unitAt(x,y)){ log('Εμπόδιο/κατειλημμένο.'); return; }
+    const dist = Math.abs(u.x-x)+Math.abs(u.y-y);
+    if(dist>u.ap){ log('Πολύ μακριά.'); return; }
+    u.x=x; u.y=y; u.ap -= dist; log(`${u.name} μετακινήθηκε.`); draw(); refreshPanel();
+  }
+
+  function findEnemyAt(x,y){ return state.enemies.find(e=>e.alive && e.x===x && e.y===y); }
+
+  function tryAttack(u,x,y){
+    if(u.ap<=0){ log('Δεν έχεις AP για επίθεση.'); return; }
+    const dist = Math.abs(u.x-x)+Math.abs(u.y-y);
+    if(dist>u.range){ log('Εκτός εμβέλειας.'); return; }
+    const target = findEnemyAt(x,y); if(!target){ log('Δεν υπάρχει στόχος.'); return; }
+    const dmg = Math.max(1, Math.floor(u.atk*(0.8+0.4*rng())) );
+    target.hp -= dmg; u.ap -= 1;
+    log(`${u.name} χτύπησε για ${dmg}.`);
+    if(target.hp<=0){ target.alive=false; log('Εξουδετερώθηκε στόχος.'); }
+    checkVictory();
+    draw(); refreshPanel();
+  }
+
+  function enemyTurn(){
+    state.turn='enemies'; log('Σειρά των εχθρών…');
+    const alive = state.enemies.filter(e=>e.alive);
+    let i=0;
+    function step(){
+      if(i>=alive.length){
+        state.turn='heroes'; resetAP(); log('Δική σου σειρά.'); draw(); refreshPanel(); return;
+      }
+      const e = alive[i++];
+      if(!e.alive) return step();
+      aiAct(e); draw(); setTimeout(step, 300);
+    }
+    step();
+  }
+
+  function aiAct(e){
+    // αν μπορεί να χτυπήσει, χτυπάει τον πιο κοντινό ήρωα
+    const targets = state.heroes.filter(h=>h.alive);
+    if(targets.length===0) return;
+    const nearest = targets.slice().sort((a,b)=>manhattan(e,a)-manhattan(e,b))[0];
+    while(e.ap>0){
+      const dist = manhattan(e, nearest);
+      if(dist<=e.range){ // επιτίθεται
+        const dmg = Math.max(1, Math.floor(e.atk*(0.8+0.4*rng())) );
+        nearest.hp -= dmg; e.ap -= 1; log('Χτυπήθηκες! -'+dmg);
+        if(nearest.hp<=0){ nearest.alive=false; log('Έπεσε ένας ήρωας…'); break; }
+      }else{ // κίνηση προς το στόχο
+        const dx = Math.sign(nearest.x - e.x), dy = Math.sign(nearest.y - e.y);
+        const trySteps=[[dx,0],[0,dy],[dx,dy]].sort(()=>rng()-0.5);
+        let moved=false;
+        for(const [sx,sy] of trySteps){
+          const nx=e.x+sx, ny=e.y+sy;
+          if(inBounds(nx,ny) && map[ny][nx]===0 && !unitAt(nx,ny)){
+            e.x=nx; e.y=ny; e.ap -= 1; moved=true; break;
+          }
+        }
+        if(!moved) break;
+      }
+    }
+    checkDefeat();
+  }
+
+  function endTurn(){
+    state.selected=null; state.mode='move';
+    enemyTurn();
+  }
+
+  btnMove.onclick=()=>{ state.mode='move'; log('Λειτουργία: Κίνηση'); draw(); };
+  btnAttack.onclick=()=>{ state.mode='attack'; log('Λειτουργία: Επίθεση'); draw(); };
+  btnEnd.onclick=endTurn;
+
+  function refreshPanel(){
+    const h = state.heroes.filter(x=>x.alive);
+    if(!h.length){ panel.innerHTML=''; return; }
+    const sel = state.selected && state.selected.alive ? state.selected : h[0];
+    state.selected = sel;
+    panel.innerHTML = h.map(u=>{
+      return `<span class="pill">${u.name} <span class="hp">HP ${u.hp}/${u.maxHp}</span> · <span class="ap">AP ${u.ap}</span> · <span class="atk">ATK ${u.atk}</span></span>`
+    }).join('');
+  }
+
+  function checkVictory(){
+    if(state.enemies.every(e=>!e.alive)){
+      // επόμενο level ή νίκη οριστική
+      if(state.levelIndex < levels.length-1){
+        openUpgrades();
+      }else{
+        log('ΝΙΚΗ! Ολοκλήρωσες την καμπάνια.');
+      }
+    }
+  }
+  function checkDefeat(){
+    if(state.heroes.every(h=>!h.alive)){
+      log('Ήττα… Δοκίμασε πάλι το επίπεδο.');
+      // επανεκκίνηση ίδιου επιπέδου
+      startLevel();
+    }
+  }
+
+  // --- Αναβαθμίσεις μεταξύ επιπέδων ---
+  function openUpgrades(){
+    overlay.style.display='flex';
+    gridEl.innerHTML='';
+    state.heroes.filter(h=>h.alive).forEach((h,i)=>{
+      const c = document.createElement('div'); c.className='upg';
+      c.innerHTML = `
+        <h3>${h.name}</h3>
+        <p>Διάλεξε μία αναβάθμιση:</p>
+        <button data-i="${i}" data-t="hp">+3 HP (Μέγιστο +3)</button><br/><br/>
+        <button data-i="${i}" data-t="atk">+1 ATK</button><br/><br/>
+        <button data-i="${i}" data-t="range">+1 Range</button>
+      `;
+      gridEl.appendChild(c);
+    });
+    gridEl.querySelectorAll('button').forEach(b=>{
+      b.onclick = ()=>{
+        const i = +b.dataset.i; const t = b.dataset.t; const h = state.heroes[i];
+        if(t==='hp'){ h.maxHp += 3; h.hp = h.maxHp; }
+        if(t==='atk'){ h.atk += 1; }
+        if(t==='range'){ h.range = Math.min(3,(h.range||1)+1); }
+        b.parentElement.querySelectorAll('button').forEach(x=>x.disabled=true);
+      };
+    });
+  }
+
+  nextLvlBtn.onclick = ()=>{
+    overlay.style.display='none';
+    state.levelIndex++; startLevel();
+  };
+
+  // --- Εκκίνηση ---
+  startLevel();
+
+  // προσαρμογή καμβά σε high-DPI
+  function fitCanvas(){
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio||1));
+    const size = Math.min(window.innerWidth-16, 820);
+    canvas.style.width = size+'px'; canvas.style.height = size+'px';
+    canvas.width = Math.floor(size*dpr); canvas.height = Math.floor(size*dpr);
+    // αναλογική κλιμάκωση σχεδίασης
+    const scaleX = canvas.width/(T*S + MAP_PAD*2);
+    const scaleY = canvas.height/(T*S + MAP_PAD*2);
+    ctx.setTransform(scaleX,0,0,scaleY,0,0);
+    draw();
+  }
+  window.addEventListener('resize', fitCanvas); fitCanvas();
+  </script></body>
+</html>
